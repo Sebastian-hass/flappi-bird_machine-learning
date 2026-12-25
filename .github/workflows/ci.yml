@@ -235,10 +235,17 @@ jobs:
 
             Review. Look for real bugs, regressions, security problems and missing tests; skip
             style nits a linter would catch. Read surrounding code when you need context.
-            Open review threads with inline comments (mcp__github_inline_comment__create_inline_comment)
-            on the lines concerned, one thread per topic, not more than 8. Every thread, and a final
-            summary comment posted with `gh pr comment`, MUST have exactly these three sections, in
-            this order, writing "Nada" (or "None") under an empty one:
+
+            No duplicates. Before posting anything, list the existing review threads with
+            `gh api graphql` (pullRequest.reviewThreads: path, line, isResolved, comments) and the PR
+            comments. Never open a thread on a topic that already has one, open or resolved, unless
+            the code changed and the problem came back (then reply in the old thread instead).
+            Open at most one thread per topic and per line; if one problem shows in several places,
+            open one thread and list the other lines in it. Not more than 8 new threads.
+
+            Threads. Open them with inline comments (mcp__github_inline_comment__create_inline_comment)
+            on the lines concerned. Every thread MUST have exactly these three sections, in this
+            order, writing "None" (or "Nada") under an empty one:
 
             ### 🔴 Blockers
             Must be fixed before merging: bugs, data loss, security, broken behaviour. Say what
@@ -248,5 +255,9 @@ jobs:
             ### 🟢 Okay
             What is right and was checked (so the author knows it was looked at).
 
-            On later pushes, do not repeat threads that are already open on unchanged code: only
-            comment on what is new, and in the summary say which earlier blockers are now fixed.
+            Summary, last. After all threads are posted, post ONE PR comment (`gh pr comment`) titled
+            "Review summary" that lists every thread of the PR (old and new) grouped under the same
+            three headings, one line each: the file:line linked to the thread, what it is about, and
+            whether it is open or resolved. Add the checks that ran and their result under
+            🟢 Okay. On later pushes, edit that summary comment (`gh pr comment --edit-last`) instead of
+            posting a new one.
