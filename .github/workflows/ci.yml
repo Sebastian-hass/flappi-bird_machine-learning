@@ -1,0 +1,263 @@
+# CI gate for pull requests.
+# 1. `detect` finds which stacks the repo uses (Python, Django, Node, static HTML, shell, notebooks).
+# 2. One job per stack runs the basic implementation checks; `tests` aggregates them and is the
+#    status check to require in branch protection.
+# 3. `review` (only on pull requests, and only if a CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY
+#    secret exists) asks Claude for a review: a full one if `tests` passed, or if the PR description
+#    explains why it fails; otherwise only a comment saying the tests must pass first.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.d.outputs.python }}
+      pytest: ${{ steps.d.outputs.pytest }}
+      django: ${{ steps.d.outputs.django }}
+      node_dirs: ${{ steps.d.outputs.node_dirs }}
+      static: ${{ steps.d.outputs.static }}
+      shell: ${{ steps.d.outputs.shell }}
+      notebooks: ${{ steps.d.outputs.notebooks }}
+      python_version: ${{ steps.d.outputs.python_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: d
+        shell: bash
+        run: |
+          skip='(^|/)(node_modules|\.venv|venv|env|site-packages|dist|build|\.git)/'
+          files() { git ls-files | grep -Ev "$skip" | grep -E "$1" || true; }
+          has() { [ -n "$(files "$1")" ] && echo true || echo false; }
+          django_dir=$(dirname "$(files '(^|/)manage\.py$' | head -1)" 2>/dev/null || true)
+          [ -n "$(files '(^|/)manage\.py$')" ] || django_dir=""
+          {
+            echo "python=$(has '\.py$')"
+            # pytest only where there are pytest-style tests outside a Django project
+            if [ -z "$django_dir" ] && [ -n "$(files '(^|/)(test_[^/]*|[^/]*_test)\.py$')" ]; then echo pytest=true; else echo pytest=false; fi
+            echo "django=$django_dir"
+            echo "node_dirs=$(files '(^|/)package\.json$' | xargs -r -n1 dirname | jq -R . | jq -sc .)"
+            echo "static=$(has '\.html?$')"
+            echo "shell=$(has '\.(sh|bash)$')"
+            echo "notebooks=$(has '\.ipynb$')"
+            # Python version: .python-version, else the minimum of requires-python, else 3.12
+            ver=$( { head -1 .python-version 2>/dev/null || true; } | grep -oE '^3\.[0-9]+' || true)
+            [ -n "$ver" ] || ver=$(grep -hoE 'requires-python *= *"[^"]*' pyproject.toml 2>/dev/null | grep -oE '3\.[0-9]+' | head -1 || true)
+            echo "python_version=${ver:-3.12}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  python:
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ needs.detect.outputs.python_version }}
+      - name: Syntax (compile every module)
+        run: python -m compileall -q -x '(^|/)(\.venv|venv|env|node_modules|site-packages)/' .
+      - name: Fatal errors (syntax, undefined names)
+        run: pipx run ruff check --select E9,F63,F7,F82 --output-format=github .
+      - name: Install dependencies
+        if: needs.detect.outputs.pytest == 'true' || needs.detect.outputs.django != ''
+        shell: bash
+        run: |
+          python -m pip install -U pip
+          dir="${{ needs.detect.outputs.django }}"
+          if [ -n "$dir" ] && [ -f "$dir/requirements.txt" ]; then pip install -r "$dir/requirements.txt"
+          elif [ -f pyproject.toml ]; then pip install -e ".[dev,test]" || pip install -e .
+          elif [ -f requirements.txt ]; then pip install -r requirements.txt
+          fi
+          [ -f requirements-dev.txt ] && pip install -r requirements-dev.txt || true
+          pip install pytest
+      - name: Pytest
+        if: needs.detect.outputs.pytest == 'true'
+        run: python -m pytest -q
+      - name: Django check and tests
+        if: needs.detect.outputs.django != ''
+        working-directory: ${{ needs.detect.outputs.django }}
+        run: |
+          python manage.py check
+          python manage.py test
+
+  node:
+    needs: detect
+    if: needs.detect.outputs.node_dirs != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detect.outputs.node_dirs) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+      - name: Build
+        run: npm run build --if-present
+      - name: Test
+        shell: bash
+        run: |
+          script=$(node -p "require('./package.json').scripts?.test ?? ''")
+          if [ -z "$script" ] || [[ "$script" == *"no test specified"* ]]; then echo "No test script"; else npm test; fi
+
+  static:
+    needs: detect
+    if: needs.detect.outputs.static == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Local links and assets exist
+        shell: python
+        run: |
+          import html.parser, pathlib, re, subprocess, sys, urllib.parse
+          tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True).stdout.split()
+          pages = [p for p in tracked if p.lower().endswith((".html", ".htm"))
+                   and not re.search(r"(^|/)(node_modules|dist|build|templates)/", p)]
+          class Refs(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.refs = []
+              def handle_starttag(self, tag, attrs):
+                  for name, value in attrs:
+                      if name in ("href", "src") and value:
+                          self.refs.append((self.getpos()[0], value.strip()))
+          broken = []
+          for page in pages:
+              parser = Refs(); parser.feed(pathlib.Path(page).read_text(errors="replace"))
+              for line, ref in parser.refs:
+                  if re.match(r"^([a-z][a-z0-9+.-]*:|//|#|\{|\$)", ref, re.I) or "{{" in ref or "{%" in ref:
+                      continue  # external, anchor or template expression
+                  path = urllib.parse.unquote(ref.split("#")[0].split("?")[0])
+                  if not path or path.startswith("/"):
+                      continue  # site-root paths depend on how the site is served
+                  target = (pathlib.Path(page).parent / path)
+                  if not target.exists():
+                      broken.append(f"::error file={page},line={line}::Missing local file: {ref}")
+          print("\n".join(broken) or f"{len(pages)} pages checked, no missing local files")
+          sys.exit(1 if broken else 0)
+
+  shell:
+    needs: detect
+    if: needs.detect.outputs.shell == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and errors
+        shell: bash
+        run: |
+          git ls-files '*.sh' '*.bash' | while read -r f; do bash -n "$f" || exit 1; done
+          git ls-files -z '*.sh' '*.bash' | xargs -0 shellcheck -S error
+
+  notebooks:
+    needs: detect
+    if: needs.detect.outputs.notebooks == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Notebooks are valid
+        run: |
+          pip install -q nbformat
+          git ls-files -z '*.ipynb' | xargs -0 python -c 'import sys, nbformat; [nbformat.validate(nbformat.read(p, as_version=4)) for p in sys.argv[1:]]; print(len(sys.argv) - 1, "notebooks valid")'
+
+  tests:
+    needs: [detect, python, node, static, shell, notebooks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All checks passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null
+
+  review:
+    needs: [tests, python, node, static, shell, notebooks]
+    if: >-
+      always() && github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    env:
+      HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+    steps:
+      - if: env.HAS_KEY != 'true'
+        run: echo "No CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret, skipping the Claude review"
+      - uses: actions/checkout@v4
+        if: env.HAS_KEY == 'true'
+        with:
+          fetch-depth: 0
+      - uses: anthropics/claude-code-action@v1
+        if: env.HAS_KEY == 'true'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api:*),Read,Glob,Grep"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            CI RESULT (job `tests`): ${{ needs.tests.result }}
+            JOB RESULTS: python=${{ needs.python.result }} node=${{ needs.node.result }} static=${{ needs.static.result }} shell=${{ needs.shell.result }} notebooks=${{ needs.notebooks.result }}
+
+            You review pull requests in this repository. Write in the language of the PR description.
+
+            Gate. Read the PR title and description (`gh pr view`).
+            - If CI RESULT is not `success` and the description does not explain why those checks fail
+              (for example a known flaky test or a failure that predates the PR), do NOT review the code.
+              Post one PR comment (`gh pr comment`) saying that the CI tests must pass before review,
+              naming the failing jobs from JOB RESULTS, and stop. Do not post it again if an identical
+              comment is already the latest on the PR.
+            - Otherwise review the diff (`gh pr diff`). If CI failed but the description explains it,
+              say so in the summary.
+
+            Review. Look for real bugs, regressions, security problems and missing tests; skip
+            style nits a linter would catch. Read surrounding code when you need context.
+
+            No duplicates. Before posting anything, list the existing review threads with
+            `gh api graphql` (pullRequest.reviewThreads: path, line, isResolved, comments) and the PR
+            comments. Never open a thread on a topic that already has one, open or resolved, unless
+            the code changed and the problem came back (then reply in the old thread instead).
+            Open at most one thread per topic and per line; if one problem shows in several places,
+            open one thread and list the other lines in it. Not more than 8 new threads.
+
+            Threads. Open them with inline comments (mcp__github_inline_comment__create_inline_comment)
+            on the lines concerned. Every thread MUST have exactly these three sections, in this
+            order, writing "None" (or "Nada") under an empty one:
+
+            ### 🔴 Blockers
+            Must be fixed before merging: bugs, data loss, security, broken behaviour. Say what
+            triggers it and how to check it.
+            ### 🟡 Suggestions
+            Worth improving but not blocking.
+            ### 🟢 Okay
+            What is right and was checked (so the author knows it was looked at).
+
+            Summary, last. After all threads are posted, post ONE PR comment (`gh pr comment`) titled
+            "Review summary" that lists every thread of the PR (old and new) grouped under the same
+            three headings, one line each: the file:line linked to the thread, what it is about, and
+            whether it is open or resolved. Add the checks that ran and their result under
+            🟢 Okay. On later pushes, edit that summary comment (`gh pr comment --edit-last`) instead of
+            posting a new one.
